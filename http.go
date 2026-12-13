@@ -58,10 +58,14 @@ func GetHttpClient() *http.Client {
 // HttpGet performs an HTTP GET request with context, validating the response
 // status and retrying transient failures with exponential backoff
 func HttpGet(ctx context.Context, url string) ([]byte, error) {
+	return httpGet(ctx, url, GetHttpClient())
+}
+
+func httpGet(ctx context.Context, url string, client *http.Client) ([]byte, error) {
 	var lastErr error
 
 	for attempt := 1; attempt <= httpMaxAttempts; attempt++ {
-		body, retryAfter, err := httpGetOnce(ctx, url)
+		body, retryAfter, err := httpGetOnce(ctx, url, client)
 		if err == nil {
 			return body, nil
 		}
@@ -91,7 +95,7 @@ func HttpGet(ctx context.Context, url string) ([]byte, error) {
 
 // httpGetOnce performs a single request. On a 429 response the server's
 // Retry-After hint (if any) is returned so the caller can honour it.
-func httpGetOnce(ctx context.Context, url string) ([]byte, time.Duration, error) {
+func httpGetOnce(ctx context.Context, url string, client *http.Client) ([]byte, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to create http request: %w", err)
@@ -99,7 +103,7 @@ func httpGetOnce(ctx context.Context, url string) ([]byte, time.Duration, error)
 	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 
-	resp, err := GetHttpClient().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to perform HTTP request: %w", err)
 	}

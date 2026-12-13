@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 
-	"golang.org/x/sync/errgroup"
-
 	cdn_ranges "github.com/taythebot/cdn-ranges"
 	"github.com/taythebot/cdn-ranges/provider"
 )
@@ -25,10 +23,20 @@ type Output struct {
 	Range    string `json:"range"`
 }
 
+type providerFailure struct {
+	name   string
+	detail string
+}
+
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	outputFlag := flag.String("output", "ranges.txt", "output file name")
 	formatFlag := flag.String("format", "txt", "output format (txt, csv, json)")
 	providerFlag := flag.String("provider", "", "provider name (case insensitive)")
+	failuresFlag := flag.String("failures", "", "write failed provider names, one per line")
 	listFlag := flag.Bool("list", false, "List available providers and exit")
 	var v4Only, v6Only bool
 	flag.BoolVar(&v4Only, "ipv4", false, "Fetch IPv4 ranges only")
@@ -42,12 +50,12 @@ func main() {
 		for _, p := range provider.Providers {
 			fmt.Println(strings.ToLower(p.Name()))
 		}
-		return
+		return 0
 	}
 
 	if !slices.Contains(formats, *formatFlag) {
 		fmt.Println("[Fatal] Format must be one of (txt, csv, json)")
-		os.Exit(1)
+		return 1
 	}
 
 	providers := provider.Providers
@@ -63,13 +71,13 @@ func main() {
 
 		if !valid {
 			fmt.Println("[Fatal] Invalid provider. Check documentation for list of available providers")
-			os.Exit(1)
+			return 1
 		}
 	}
 
 	if *outputFlag == "" {
 		fmt.Println("[Fatal] Output file must be specified (-output <file>)")
-		os.Exit(1)
+		return 1
 	}
 
 	if *v4Flag {
@@ -83,22 +91,21 @@ func main() {
 	outputFile, err := os.Create(*outputFlag)
 	if err != nil {
 		fmt.Printf("[Fatal] Failed to create output file: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer outputFile.Close()
 
 	var (
-		count  int // No atomic usage since writer thread is 1
-		output = make(chan Output, 1)
-		queue  = make(chan provider.Provider, 4)
-		g, ctx = errgroup.WithContext(context.Background())
-		wg     sync.WaitGroup
+		count    int // No atomic usage since writer thread is 1
+		output   = make(chan Output, 1)
+		queue    = make(chan provider.Provider, 4)
+		writerWG sync.WaitGroup
 	)
 
 	// Output file write
-	wg.Add(1)
+	writerWG.Add(1)
 	go func() {
-		defer wg.Done()
+		defer writerWG.Done()
 
 		var csvWriter *csv.Writer
 		if *formatFlag == "csv" {
@@ -125,36 +132,53 @@ func main() {
 		}
 	}()
 
-	// Task queue for providers
-	wg.Add(1)
 	go func() {
-		defer wg.Done()
-
 		for _, p := range providers {
 			queue <- p
 		}
-
 		close(queue)
 	}()
 
-	// Workers
+	var (
+		failMu      sync.Mutex
+		failures    []providerFailure
+		workerWG    sync.WaitGroup
+		ctx         = context.Background()
+		noteFailure = func(name, detail string) {
+			failMu.Lock()
+			defer failMu.Unlock()
+			failures = append(failures, providerFailure{name: name, detail: detail})
+			fmt.Printf("[Warn] %s: %s\n", name, detail)
+			if os.Getenv("GITHUB_ACTIONS") == "true" {
+				fmt.Println(formatProviderWarning(name, detail))
+			}
+		}
+	)
+
 	for i := 0; i < 4; i++ {
-		g.Go(func() error {
+		workerWG.Add(1)
+		go func() {
+			defer workerWG.Done()
+
 			for p := range queue {
 				fmt.Printf("[Info] Fetching %s ranges\n", p.Name())
 
 				rawV4, rawV6, err := p.Fetch(ctx)
 				if err != nil {
-					return fmt.Errorf("failed to fetch %s ranges: %w", p.Name(), err)
+					noteFailure(p.Name(), fmt.Sprintf("failed to fetch ranges: %v", err))
+					continue
 				}
 
 				v4, v6, err := cdn_ranges.Sanitize(append(rawV4, rawV6...))
 				if err != nil {
-					return fmt.Errorf("%s returned bad data: %w", p.Name(), err)
+					noteFailure(p.Name(), fmt.Sprintf("returned bad data: %v", err))
+					continue
 				}
 
 				if len(v4)+len(v6) == 0 {
 					fmt.Printf("[Warn] %s returned no ranges\n", p.Name())
+				} else {
+					fmt.Printf("[Info] Fetched %s: %d ipv4, %d ipv6\n", p.Name(), len(v4), len(v6))
 				}
 
 				if *v4Flag || (!*v4Flag && !*v6Flag) {
@@ -177,20 +201,57 @@ func main() {
 					}
 				}
 			}
-
-			return nil
-		})
+		}()
 	}
 
-	// Wait for data fetch to finish
-	if err := g.Wait(); err != nil {
-		fmt.Printf("[Fatal] Failed to fetch ranges: %v\n", err)
-		os.Exit(1)
-	}
-
-	// Wait for all writes to finish
+	workerWG.Wait()
 	close(output)
-	wg.Wait()
+	writerWG.Wait()
+
+	slices.SortFunc(failures, func(a, b providerFailure) int {
+		return strings.Compare(a.name, b.name)
+	})
+
+	if *failuresFlag != "" {
+		var b strings.Builder
+		for _, f := range failures {
+			b.WriteString(f.name)
+			b.WriteByte('\n')
+		}
+		if err := os.WriteFile(*failuresFlag, []byte(b.String()), 0o644); err != nil {
+			fmt.Printf("[Fatal] Failed to write failures file: %v\n", err)
+			return 1
+		}
+	}
+
+	if len(providers) > 0 && len(failures) == len(providers) {
+		fmt.Println("[Fatal] Failed to fetch ranges: every provider failed")
+		for _, f := range failures {
+			fmt.Printf("[Fatal] %s: %s\n", f.name, f.detail)
+		}
+		return 1
+	}
+
+	if len(failures) > 0 {
+		names := make([]string, len(failures))
+		for i, f := range failures {
+			names[i] = f.name
+		}
+		fmt.Printf("[Warn] Finished with %d provider failure(s): %s\n", len(failures), strings.Join(names, ", "))
+		fmt.Printf("[Info] Wrote %d ranges to %s\n", count, *outputFlag)
+		return 2
+	}
 
 	fmt.Printf("[Info] Successfully downloaded %d ranges in %s\n", count, *outputFlag)
+	return 0
+}
+
+// formatProviderWarning is a GitHub Actions workflow command. %, CR and LF
+// are escaped so a provider error cannot break out of the annotation.
+func formatProviderWarning(name, detail string) string {
+	return "::warning title=" + name + "::" + name + ": " + workflowCommandEscape(detail)
+}
+
+func workflowCommandEscape(s string) string {
+	return strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(s)
 }

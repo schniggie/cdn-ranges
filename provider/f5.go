@@ -2,9 +2,9 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"regexp"
-	"strings"
+	"fmt"
 
 	cdn_ranges "github.com/taythebot/cdn-ranges"
 )
@@ -13,69 +13,64 @@ var _ Provider = (*F5)(nil)
 
 type F5 struct{}
 
-const f5DocURL = "https://docs.cloud.f5.com/docs-v2/platform/reference/network-cloud-ref"
-
-// Sections of the reference page that describe client-facing edge ranges.
-// The page also lists log receivers, DNS health checkers and bot defense
-// egress addresses, which are not CDN edges.
-var f5EdgeSections = []string{
-	"Regional Edges",
-	"Content Distribution Network",
-}
-
-var (
-	f5HeadingRe = regexp.MustCompile(`(?is)<h[1-4][^>]*>(.*?)</h[1-4]>`)
-	f5CIDRRe    = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}\b`)
-)
+// F5 publishes this manifest for firewall automation. The HTML reference
+// page links to it. Only regional edges and the content-distribution
+// network are client-facing CDN ranges; log receivers, DNS health checks
+// and bot-defense egress are not.
+const f5RangesURL = "https://docs.f5.com/distributed-cloud/reference/ips-domains.json"
 
 func (p *F5) Name() string {
 	return "F5"
 }
 
-// Fetch parses the public F5 Distributed Cloud IP reference page. F5 does
-// not publish a machine readable list; the page is server rendered so the
-// relevant tables can be extracted by heading.
 func (p *F5) Fetch(ctx context.Context) ([]string, []string, error) {
-	resp, err := cdn_ranges.HttpGet(ctx, f5DocURL)
+	resp, err := cdn_ranges.HttpGetF5(ctx, f5RangesURL)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	page := string(resp)
-	headings := f5HeadingRe.FindAllStringSubmatchIndex(page, -1)
-
-	var v4 []string
-	for i, h := range headings {
-		title := strings.ToLower(stripTags(page[h[2]:h[3]]))
-		if !containsAny(title, f5EdgeSections) {
-			continue
-		}
-
-		end := len(page)
-		if i+1 < len(headings) {
-			end = headings[i+1][0]
-		}
-
-		v4 = append(v4, f5CIDRRe.FindAllString(page[h[1]:end], -1)...)
-	}
-
-	if len(v4) == 0 {
-		return nil, nil, errors.New("no ranges found on reference page; layout may have changed")
-	}
-
-	return v4, nil, nil
+	return parseF5Manifest(resp)
 }
 
-func stripTags(s string) string {
-	return strings.TrimSpace(regexp.MustCompile(`<[^>]+>`).ReplaceAllString(s, ""))
+type f5Manifest struct {
+	Services struct {
+		RegionalEdges struct {
+			Regions map[string]f5Prefixes `json:"regions"`
+		} `json:"regional_edges"`
+		CDN f5Prefixes `json:"cdn"`
+	} `json:"services"`
 }
 
-func containsAny(s string, needles []string) bool {
-	for _, n := range needles {
-		if strings.Contains(s, strings.ToLower(n)) {
-			return true
-		}
+type f5Prefixes struct {
+	IPv4CIDRs []string `json:"ipv4_cidrs"`
+	IPv6CIDRs []string `json:"ipv6_cidrs"`
+	IPv4IPs   []string `json:"ipv4_ips"`
+	IPv6IPs   []string `json:"ipv6_ips"`
+}
+
+func (p f5Prefixes) appendTo(out []string) []string {
+	out = append(out, p.IPv4CIDRs...)
+	out = append(out, p.IPv6CIDRs...)
+	out = append(out, p.IPv4IPs...)
+	out = append(out, p.IPv6IPs...)
+	return out
+}
+
+// parseF5Manifest returns the regional-edge and CDN prefixes. Address
+// families are left mixed; Sanitize splits them.
+func parseF5Manifest(body []byte) ([]string, []string, error) {
+	var manifest f5Manifest
+	if err := json.Unmarshal(body, &manifest); err != nil {
+		return nil, nil, fmt.Errorf("failed to unmarshal json: %w", err)
 	}
 
-	return false
+	var ranges []string
+	for _, region := range manifest.Services.RegionalEdges.Regions {
+		ranges = region.appendTo(ranges)
+	}
+	ranges = manifest.Services.CDN.appendTo(ranges)
+
+	if len(ranges) == 0 {
+		return nil, nil, errors.New("no regional edge or CDN ranges in manifest; layout may have changed")
+	}
+	return ranges, nil, nil
 }

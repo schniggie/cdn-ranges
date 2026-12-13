@@ -9,6 +9,13 @@
 #   output/<provider>-ipv6.txt  IPv6 ranges of a single provider
 #   output/.lastrun             timestamp of the last successful run
 #
+# A provider that fails to fetch does not abort the run. cdn-ranges exits 2
+# and writes that provider's name to the failures file; this script then
+# copies the provider's rows from the previous output/all-cdn.csv. The run
+# still fails when every provider fails (exit 1) or the regression checks
+# below reject the snapshot. On GitHub Actions the failures are also
+# workflow warnings.
+#
 # Usage: scripts/update-output.sh [path-to-cdn-ranges-binary]
 set -euo pipefail
 
@@ -28,8 +35,51 @@ mkdir -p "${out}"
 # each other. The published files are only replaced once the snapshot has
 # passed the regression checks below.
 new_csv="$(mktemp)"
-trap 'rm -f "${new_csv}"' EXIT
-"${bin}" -format csv -output "${new_csv}"
+fail_file="$(mktemp)"
+trap 'rm -f "${new_csv}" "${fail_file}"' EXIT
+
+status=0
+"${bin}" -format csv -output "${new_csv}" -failures "${fail_file}" || status=$?
+if [[ "${status}" -ne 0 && "${status}" -ne 2 ]]; then
+  echo "ERROR: cdn-ranges exited ${status}" >&2
+  exit "${status}"
+fi
+
+keep_previous_provider() { # <provider name>
+  local provider="$1"
+  local filtered kept
+  if [[ ! "${provider}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+    echo "[Warn] Ignoring unexpected provider name in failures file" >&2
+    return
+  fi
+
+  filtered="$(mktemp)"
+  awk -F, -v p="${provider}" 'NR == 1 || tolower($1) != tolower(p)' "${new_csv}" > "${filtered}"
+  mv "${filtered}" "${new_csv}"
+
+  if [[ -s "${out}/all-cdn.csv" ]]; then
+    kept="$(awk -F, -v p="${provider}" 'NR > 1 && tolower($1) == tolower(p) { n++ } END { print n + 0 }' "${out}/all-cdn.csv")"
+    awk -F, -v p="${provider}" 'NR > 1 && tolower($1) == tolower(p)' "${out}/all-cdn.csv" >> "${new_csv}"
+    echo "[Warn] ${provider}: fetch failed; kept ${kept} previous ranges" >&2
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+      echo "::warning title=${provider}::Fetch failed; kept ${kept} previous ranges"
+    fi
+  else
+    echo "[Warn] ${provider}: fetch failed and there is no previous output to keep" >&2
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+      echo "::warning title=${provider}::Fetch failed and there is no previous output to keep"
+    fi
+  fi
+}
+
+if [[ -s "${fail_file}" ]]; then
+  while IFS= read -r provider; do
+    [[ -z "${provider}" ]] && continue
+    keep_previous_provider "${provider}"
+  done < "${fail_file}"
+elif [[ "${status}" -eq 2 ]]; then
+  echo "[Warn] cdn-ranges reported a partial failure but did not name a provider" >&2
+fi
 
 count_provider() { # <csv> <provider, any case>
   awk -F, -v p="$2" 'NR > 1 && tolower($1) == tolower(p) { n++ } END { print n + 0 }' "$1"
@@ -60,6 +110,7 @@ if [[ -s "${out}/all-cdn.csv" ]]; then
 fi
 
 mv "${new_csv}" "${out}/all-cdn.csv"
+rm -f "${fail_file}"
 trap - EXIT
 
 awk -F, 'NR > 1 && $2 == "ipv4" { print $3 }' "${out}/all-cdn.csv" > "${out}/all-cdn.txt"
@@ -74,3 +125,8 @@ while read -r provider; do
 done < <("${bin}" -list)
 
 date -u +"%Y-%m-%dT%H:%M:%SZ" > "${out}/.lastrun"
+
+echo "[Info] Range counts:"
+while read -r provider; do
+  printf '[Info] %s: %s\n' "${provider}" "$(count_provider "${out}/all-cdn.csv" "${provider}")"
+done < <("${bin}" -list)
