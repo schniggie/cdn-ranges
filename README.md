@@ -23,6 +23,8 @@ Ranges are refreshed every 60 minutes and committed to [`output/`](https://githu
 | `output/<provider>-ipv6.txt`| IPv6 ranges of a single provider               |
 | `output/.lastrun`           | UTC timestamp of the last run                  |
 
+When a provider fails to fetch, the update keeps that provider's previous ranges, logs a warning (a GitHub Actions warning annotation in the scheduled workflow), and still publishes ranges from the providers that succeeded. The run fails if every provider fails, or if `scripts/update-output.sh` rejects the result because a provider that used to have ranges lost them all or the total shrank by more than 30%.
+
 Raw file example: `https://raw.githubusercontent.com/schniggie/cdn-ranges/main/output/all-cdn.txt`
 
 ## CDN Providers
@@ -44,7 +46,7 @@ Raw file example: `https://raw.githubusercontent.com/schniggie/cdn-ranges/main/o
 | Edgecast       | AS15133                                                                                                                                                                                                                                                                                                                                                                                                |
 | EdgeNext       | AS139057, AS149981                                                                                                                                                                                                                                                                                                                                                                                     |
 | Edgio          | AS60261                                                                                                                                                                                                                                                                                                                                                                                                |
-| F5             | https://docs.cloud.f5.com/docs-v2/platform/reference/network-cloud-ref (Regional Edges and CDN sections)                                                                                                                                                                                                                                                                                               |
+| F5             | https://docs.f5.com/distributed-cloud/reference/ips-domains.json (regional edge and CDN prefixes)                                                                                                                                                                                                                                                                                                     |
 | Fastly         | https://api.fastly.com/public-ip-list                                                                                                                                                                                                                                                                                                                                                                  |
 | Gcore          | https://api.gcore.com/cdn/public-ip-list                                                                                                                                                                                                                                                                                                                                                               |
 | GoCache        | https://gocache.com.br/ips                                                                                                                                                                                                                                                                                                                                                                             |
@@ -126,6 +128,8 @@ Regenerate the pre-generated lists in `output/` locally
 ```bash
 scripts/update-output.sh
 ```
+
+If one provider fails, its previous ranges are left in place and the command continues.
 
 ## Output Formats
 
